@@ -1,0 +1,149 @@
+name: Build Portable Windows App (2.1.1)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore
+        run: dotnet restore BatchVideoStudio.sln
+
+      - name: Run core tests
+        run: dotnet test tests/BatchVideoStudio.Core.Tests/BatchVideoStudio.Core.Tests.csproj --configuration Release --no-restore
+
+      - name: Publish self-contained Windows x64 app
+        run: >-
+          dotnet publish src/BatchVideoStudio.App/BatchVideoStudio.App.csproj
+          --configuration Release
+          --runtime win-x64
+          --self-contained true
+          -p:UseAppHost=true
+          -p:CETCompat=false
+          -p:PublishSingleFile=false
+          -p:DebugType=None
+          -p:DebugSymbols=false
+          --output artifacts/publish
+
+      - name: Bundle complete FFmpeg runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = Join-Path $env:RUNNER_TEMP "ffmpeg-release-essentials.zip"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $archive
+          $extract = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
+          Expand-Archive -Path $archive -DestinationPath $extract -Force
+
+          $bin = Get-ChildItem -Path $extract -Directory -Recurse | Where-Object { $_.Name -eq "bin" } | Select-Object -First 1
+          if (-not $bin) { throw "FFmpeg bin folder was not found in the downloaded archive." }
+
+          $tools = Join-Path (Resolve-Path "artifacts/publish") "tools"
+          New-Item -ItemType Directory -Force -Path $tools | Out-Null
+          # FFmpeg Windows builds use DLLs beside ffmpeg.exe/ffprobe.exe. Copy the entire bin folder.
+          Copy-Item -Path (Join-Path $bin.FullName "*") -Destination $tools -Recurse -Force
+
+          $ffmpeg = Join-Path $tools "ffmpeg.exe"
+          $ffprobe = Join-Path $tools "ffprobe.exe"
+          if (-not (Test-Path $ffmpeg) -or -not (Test-Path $ffprobe)) { throw "FFmpeg executables are missing after extraction." }
+          & $ffmpeg -hide_banner -version | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Bundled ffmpeg.exe failed its version check (exit $LASTEXITCODE)." }
+          & $ffprobe -hide_banner -version | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Bundled ffprobe.exe failed its version check (exit $LASTEXITCODE)." }
+
+          Copy-Item "FFMPEG_NOTICES.md" "artifacts/publish/FFMPEG_NOTICES.md" -Force
+          Copy-Item "LICENSE" "artifacts/publish/LICENSE" -Force
+          Copy-Item "README_FA.md" "artifacts/publish/راهنمای-فارسی.txt" -Force
+
+          $thirdParty = Join-Path (Resolve-Path "artifacts/publish") "third-party/ffmpeg"
+          New-Item -ItemType Directory -Force -Path $thirdParty | Out-Null
+          Get-ChildItem -Path $extract -File -Recurse | Where-Object { $_.Name -match '^(LICENSE|COPYING|README)' } | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path $thirdParty $_.Name) -Force
+          }
+
+      - name: Configure Windows crash dumps for startup diagnostics
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dumpDir = Join-Path $PWD "artifacts/crashdumps"
+          New-Item -ItemType Directory -Force -Path $dumpDir | Out-Null
+          $key = "HKCU:\Software\Microsoft\Windows\Windows Error Reporting\LocalDumps\BatchVideoStudio.exe"
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpFolder -Value $dumpDir -PropertyType ExpandString -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpType -Value 2 -PropertyType DWord -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpCount -Value 3 -PropertyType DWord -Force | Out-Null
+
+      - name: Smoke test WPF application startup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $publish = (Resolve-Path "artifacts/publish").Path
+          $exe = Join-Path $publish "BatchVideoStudio.exe"
+          if (-not (Test-Path $exe)) { throw "Published application executable was not found: $exe" }
+          $log = Join-Path $env:LOCALAPPDATA "BatchVideoStudio/logs/startup.log"
+          if (Test-Path $log) { Remove-Item $log -Force }
+          $process = Start-Process -FilePath $exe -ArgumentList "--smoke-test" -PassThru -WorkingDirectory $publish
+          if (-not $process.WaitForExit(45000)) {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            throw "WPF startup smoke test timed out after 45 seconds."
+          }
+          $process.Refresh()
+          if ($process.ExitCode -ne 0) {
+            Write-Host "===== BatchVideoStudio startup.log ====="
+            if (Test-Path $log) { Get-Content $log | Write-Host } else { Write-Host "No managed startup log was created; this suggests a native crash before App initialization." }
+            Write-Host "===== Recent Windows Application errors ====="
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = (Get-Date).AddMinutes(-8) } -ErrorAction SilentlyContinue |
+              Where-Object { $_.ProviderName -in @('Application Error', '.NET Runtime', 'Windows Error Reporting') } |
+              Select-Object -First 12 TimeCreated, ProviderName, Id, Message |
+              Format-List | Out-String -Width 240 | Write-Host
+            $exitHex = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$process.ExitCode), 0).ToString("X8")
+            throw "WPF startup smoke test failed with exit code $($process.ExitCode) (hex: 0x$exitHex)."
+          }
+          Write-Host "WPF main window smoke test passed."
+
+      - name: Upload startup crash dumps (if any)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: BatchVideoStudio-startup-crash-diagnostics
+          path: artifacts/crashdumps/**
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Create portable ZIP only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "artifacts/release" | Out-Null
+          Compress-Archive -Path "artifacts/publish/*" -DestinationPath "artifacts/release/BatchVideoStudio-Portable-Windows-x64.zip" -CompressionLevel Optimal -Force
+
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BatchVideoStudio-Portable-Windows-x64
+          path: artifacts/release/BatchVideoStudio-Portable-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release for version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/release/BatchVideoStudio-Portable-Windows-x64.zip
+          generate_release_notes: true
